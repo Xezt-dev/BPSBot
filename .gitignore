@@ -1,5 +1,6 @@
 .env
-venv/
 __pycache__/
 *.pyc
-ban_state.json
+moderation.db
+moderation.db-shm
+moderation.db-wal
