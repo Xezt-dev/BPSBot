@@ -164,15 +164,14 @@ async def get_all_restrictions():
 
 
 async def get_player(user_id):
-    """Get Roblox username and display name."""
-
-    result = await roblox_request(
-        "GET",
-        f"https://users.roblox.com/v1/users/{user_id}",
-        headers={}
-    )
-
-    return result
+    async with session.get(
+        f"https://users.roblox.com/v1/users/{user_id}"
+    ) as response:
+        if response.status != 200:
+            raise RuntimeError(
+                f"Roblox user lookup failed: {response.status}"
+            )
+        return await response.json()
 
 
 async def get_user_restriction(user_id):
@@ -685,6 +684,11 @@ async def command_error(
 @bot.event
 async def on_ready():
     logger.info("Logged in as %s", bot.user)
+
+    if not getattr(bot, "commands_synced", False):
+        await bot.tree.sync()
+        bot.commands_synced = True
+        logger.info("Discord slash commands synchronized.")
 
     if not ban_sync_loop.is_running():
         ban_sync_loop.change_interval(
