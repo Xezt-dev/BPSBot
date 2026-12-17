@@ -1,8 +1,13 @@
-
 import os
 import asyncio
+import inspect
+
+if not hasattr(asyncio, "iscoroutinefunction"):
+    asyncio.iscoroutinefunction = inspect.iscoroutinefunction
 import sqlite3
 import logging
+if not hasattr(asyncio, "iscoroutinefunction"):
+    asyncio.iscoroutinefunction = inspect.iscoroutinefunction
 
 from datetime import datetime, timezone
 
@@ -145,8 +150,9 @@ bot = commands.Bot(
     intents=intents
 )
 
-session = None
+session: aiohttp.ClientSession | None = None
 sync_lock = asyncio.Lock()
+commands_synced = False
 
 
 # ==========================================
@@ -154,19 +160,25 @@ sync_lock = asyncio.Lock()
 # ==========================================
 
 def moderator_only():
-    async def predicate(interaction):
+    async def predicate(interaction: discord.Interaction):
 
         if interaction.guild is None:
             raise app_commands.CheckFailure(
                 "This command can only be used in a server."
             )
 
-        if interaction.user.guild_permissions.administrator:
+        member = interaction.user
+        if not isinstance(member, discord.Member):
+            raise app_commands.CheckFailure(
+                "This command can only be used in a server."
+            )
+
+        if member.guild_permissions.administrator:
             return True
 
         if any(
             role.id in MODERATOR_ROLE_IDS
-            for role in interaction.user.roles
+            for role in member.roles
         ):
             return True
 
@@ -183,11 +195,19 @@ def moderator_only():
 
 async def roblox_request(method, url, **kwargs):
 
+    client = session
+
+    if client is None:
+        raise RuntimeError("HTTP session has not been initialized.")
+
+    if not ROBLOX_API_KEY:
+        raise RuntimeError("ROBLOX_API_KEY is missing from .env")
+
     headers = kwargs.pop("headers", {})
     headers["x-api-key"] = ROBLOX_API_KEY
     headers["Content-Type"] = "application/json"
 
-    async with session.request(
+    async with client.request(
         method,
         url,
         headers=headers,
@@ -241,7 +261,12 @@ async def get_all_restrictions():
 
 async def get_player(user_id):
 
-    async with session.get(
+    client = session
+
+    if client is None:
+        raise RuntimeError("HTTP session has not been initialized.")
+
+    async with client.get(
         f"https://users.roblox.com/v1/users/{user_id}"
     ) as response:
 
@@ -255,10 +280,33 @@ async def get_player(user_id):
 
 async def get_user_restriction(user_id):
 
-    return await roblox_request(
-        "GET",
-        f"{ROBLOX_BASE_URL}/{user_id}"
-    )
+    user_id = str(user_id)
+
+    # Retrieve all restriction records from Roblox
+    restrictions = await get_all_restrictions()
+
+    for restriction in restrictions:
+
+        user_data = restriction.get("user")
+
+        if isinstance(user_data, str):
+            restriction_user_id = (
+                user_data.rstrip("/").split("/")[-1]
+            )
+
+        elif isinstance(user_data, dict):
+            restriction_user_id = (
+                user_data.get("userId")
+                or user_data.get("id")
+            )
+
+        else:
+            continue
+
+        if str(restriction_user_id) == user_id:
+            return restriction
+
+    return None
 
 
 async def ban_player(
@@ -306,6 +354,37 @@ async def unban_player(user_id):
 # DATE FORMATTING
 # ==========================================
 
+def parse_ban_duration(value):
+
+    duration = value.strip().lower()
+
+    if duration in {"permanent", "perm"}:
+        return None
+
+    units = {
+        "m": 60,
+        "h": 3600,
+        "d": 86400,
+        "w": 604800,
+        "y": 31536000,
+    }
+
+    if len(duration) < 2 or not duration[:-1].isdigit():
+        raise ValueError(
+            "Invalid duration. Use 30m, 12h, 7d, 2w, 1y, or permanent."
+        )
+
+    amount = int(duration[:-1])
+    unit = duration[-1]
+
+    if amount <= 0 or unit not in units:
+        raise ValueError(
+            "Invalid duration. Use 30m, 12h, 7d, 2w, 1y, or permanent."
+        )
+
+    return f"{amount * units[unit]}s"
+
+
 def parse_date(value):
 
     if not value:
@@ -324,6 +403,48 @@ def parse_date(value):
     except (ValueError, TypeError):
         return str(value)
 
+def format_duration(value):
+
+    if not value:
+        return "Permanent"
+
+    try:
+        # Roblox may return durations like "3600s"
+        duration = str(value).strip().lower()
+
+        if duration.endswith("s"):
+            duration = duration[:-1]
+
+        seconds = int(float(duration))
+
+        if seconds <= 0:
+            return "Permanent"
+
+        units = [
+            ("year", 31536000),
+            ("month", 2592000),
+            ("week", 604800),
+            ("day", 86400),
+            ("hour", 3600),
+            ("minute", 60),
+            ("second", 1)
+        ]
+
+        parts = []
+
+        for name, unit_seconds in units:
+            amount, seconds = divmod(seconds, unit_seconds)
+
+            if amount:
+                parts.append(
+                    f"{amount} {name}{'s' if amount != 1 else ''}"
+                )
+
+        return ", ".join(parts)
+
+    except (ValueError, TypeError):
+        return str(value)
+
 
 # ==========================================
 # DISCORD EMBEDS
@@ -332,16 +453,23 @@ def parse_date(value):
 def make_ban_embed(
     user,
     restriction,
-    banned_by="Unknown"
+    banned_by="System"
 ):
+    # Get the current restriction information
+    restriction_data = restriction.get("gameJoinRestriction", {})
+
+    # Check whether the player is currently banned
+    is_active = restriction_data.get("active", False)
+
+    # Display duration only if the ban is active
+    if is_active:
+        duration = format_duration(restriction_data.get("duration"))
+    else:
+        duration = "Not currently banned"
 
     user_id = user.get("id", "Unknown")
     username = user.get("name", "Unknown")
     display_name = user.get("displayName", username)
-
-    restriction_data = restriction.get(
-        "gameJoinRestriction", {}
-    )
 
     embed = discord.Embed(
         title=f"🔨 Player Banned: {username}",
@@ -376,7 +504,7 @@ def make_ban_embed(
     embed.add_field(
         name="Date Banned",
         value=parse_date(
-            restriction.get("createTime")
+            restriction.get("gameJoinRestriction", {}).get("startTime")
             or restriction.get("updateTime")
         ),
         inline=True
@@ -390,9 +518,7 @@ def make_ban_embed(
 
     embed.add_field(
         name="Ban Duration",
-        value=restriction_data.get(
-            "duration", "Permanent / Not specified"
-        ),
+        value=duration,
         inline=True
     )
 
@@ -418,7 +544,7 @@ def make_ban_embed(
 
     embed.add_field(
         name="Status",
-        value="🔴 Currently Banned",
+        value="🔴 Currently Banned" if is_active else "🟢 Not Banned",
         inline=True
     )
 
@@ -433,7 +559,7 @@ def make_ban_embed(
 # DISCORD FORUM MANAGEMENT
 # ==========================================
 
-async def get_forum():
+async def get_forum() -> discord.ForumChannel:
 
     channel = bot.get_channel(FORUM_CHANNEL_ID)
 
@@ -493,9 +619,18 @@ async def update_ban_thread(user_id, active):
 
     try:
 
-        thread = await bot.fetch_channel(
+        channel = await bot.fetch_channel(
             int(entry["thread_id"])
         )
+
+        if not isinstance(channel, discord.Thread):
+            logger.warning(
+                "Channel %s is not a Discord thread.",
+                entry["thread_id"]
+            )
+            return
+
+        thread: discord.Thread = channel
 
         if active:
 
@@ -549,11 +684,32 @@ async def synchronize_bans():
 
         for restriction in restrictions:
 
-            user_data = restriction.get("user", {})
+            # Roblox may return the user as a resource-name string
+            # (example: "users/123456789") or as a dictionary.
 
-            user_id = user_data.get("userId")
+            user_data = restriction.get("user")
 
-            if not user_id:
+            if isinstance(user_data, dict):
+                user_id = (
+                    user_data.get("userId")
+                    or user_data.get("id")
+                )
+
+            elif isinstance(user_data, str):
+                user_id = user_data.rstrip("/").split("/")[-1]
+
+            else:
+                logger.warning(
+                    "Unexpected user field in restriction: %r",
+                    restriction
+                )
+                continue
+
+            if not user_id or not str(user_id).isdigit():
+                logger.warning(
+                    "Could not extract Roblox user ID: %r",
+                    restriction
+                )
                 continue
 
             user_id = str(user_id)
@@ -567,39 +723,49 @@ async def synchronize_bans():
             )
 
             # GET EXISTING DATABASE RECORD
-            previous = get_ban(user_id)
-
             try:
+                previous = get_ban(user_id)
 
-                # NEW BAN
-                if active and not previous:
+                # ACTIVE BAN
+                if active:
+                    # No database record: create discussion
+                    if not previous:
+                        await create_ban_thread(user_id, restriction)
+                    else:
+                        thread_id = previous["thread_id"]
 
-                    await create_ban_thread(
-                        user_id,
-                        restriction
-                    )
+                        # Missing thread ID: create discussion
+                        if not thread_id:
+                            await create_ban_thread(user_id, restriction)
+                        else:
+                            try:
+                                # Check whether the Discord discussion still exists
+                                channel = await bot.fetch_channel(int(thread_id))
 
-                # EXISTING BAN CHANGED STATUS
-                elif (
-                    previous
-                    and bool(previous["active"]) != active
-                ):
+                                if not isinstance(channel, discord.Thread):
+                                    logger.warning(
+                                        "Invalid discussion for user %s. Creating replacement.",
+                                        user_id
+                                    )
+                                    await create_ban_thread(user_id, restriction)
+                                elif not bool(previous["active"]):
+                                    # Restore an existing discussion if the ban was reinstated
+                                    await update_ban_thread(user_id, True)
+                                else:
+                                    save_ban(user_id=user_id, active=True)
 
-                    await update_ban_thread(
-                        user_id,
-                        active
-                    )
+                            except discord.NotFound:
+                                logger.warning(
+                                    "Discussion deleted for user %s. Recreating it.",
+                                    user_id
+                                )
+                                await create_ban_thread(user_id, restriction)
 
-                # EXISTING BAN STILL ACTIVE
-                elif active and previous:
-
-                    save_ban(
-                        user_id=user_id,
-                        active=True
-                    )
+                # INACTIVE BAN
+                elif previous and bool(previous["active"]) != active:
+                    await update_ban_thread(user_id, False)
 
             except Exception:
-
                 logger.exception(
                     "Failed to synchronize user %s",
                     user_id
@@ -638,7 +804,7 @@ async def before_sync():
 )
 @app_commands.describe(
     user_id="Roblox User ID",
-    duration="Ban duration in Roblox API format, or leave empty for permanent",
+    duration="Duration: 30m, 12h, 7d, 2w, 1y, or permanent",
     reason="Reason shown to the player",
     private_reason="Internal moderation notes"
 )
@@ -646,9 +812,9 @@ async def before_sync():
 async def ban(
     interaction: discord.Interaction,
     user_id: str,
+    duration: str,
     reason: str,
-    private_reason: str,
-    duration: str = ""
+    private_reason: str
 ):
 
     await interaction.response.defer(
@@ -665,10 +831,20 @@ async def ban(
         return
 
     try:
+        parsed_duration = parse_ban_duration(duration)
+    except ValueError as error:
+        await interaction.followup.send(
+            str(error),
+            ephemeral=True
+        )
+        return
 
+    logger.info("Sending Roblox ban duration: %s", parsed_duration)
+
+    try:
         await ban_player(
             user_id,
-            duration,
+            parsed_duration,
             reason,
             private_reason
         )
@@ -773,12 +949,25 @@ async def baninfo(
 
     try:
 
+        # Get the player's current Roblox information
+        user = await get_player(user_id)
+
+        # Find their restriction record
         restriction = await get_user_restriction(
             user_id
         )
 
-        user = await get_player(user_id)
+        if restriction is None:
 
+            await interaction.followup.send(
+                f"No ban or restriction record was found for "
+                f"**{user.get('name', user_id)}** (`{user_id}`).",
+                ephemeral=True
+            )
+
+            return
+
+        # Create embed using the latest Roblox data
         embed = make_ban_embed(
             user,
             restriction
@@ -797,7 +986,6 @@ async def baninfo(
             f"Failed to retrieve information: {error}",
             ephemeral=True
         )
-
 
 # ==========================================
 # /SYNCBANS COMMAND
@@ -872,16 +1060,18 @@ async def command_error(
 @bot.event
 async def on_ready():
 
+    global commands_synced
+
     logger.info(
         "Logged in as %s",
         bot.user
     )
 
-    if not getattr(bot, "commands_synced", False):
+    if not commands_synced:
 
         await bot.tree.sync()
 
-        bot.commands_synced = True
+        commands_synced = True
 
         logger.info("Slash commands synchronized.")
 
@@ -902,16 +1092,17 @@ async def main():
 
     global session
 
-    if not all([
-        DISCORD_TOKEN,
-        ROBLOX_API_KEY,
-        UNIVERSE_ID,
-        FORUM_CHANNEL_ID
-    ]):
+    if not DISCORD_TOKEN:
+        raise RuntimeError("DISCORD_TOKEN is missing from .env")
 
-        raise RuntimeError(
-            "Missing required environment configuration."
-        )
+    if not ROBLOX_API_KEY:
+        raise RuntimeError("ROBLOX_API_KEY is missing from .env")
+
+    if not UNIVERSE_ID:
+        raise RuntimeError("ROBLOX_UNIVERSE_ID is missing from .env")
+
+    if not FORUM_CHANNEL_ID:
+        raise RuntimeError("DISCORD_FORUM_CHANNEL_ID is missing from .env")
 
     # CREATE SQLITE DATABASE
     initialize_database()
